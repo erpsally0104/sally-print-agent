@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -32,6 +31,10 @@ in this order:
     is installed (Acrobat and Foxit do; Edge does not).
  3. Nothing — return errNoPdfHelper, and Sally quietly falls back to the
     browser's print dialog rather than failing the user's print.
+
+Labels take route 1 only, and only with the helper the installer ships
+(windowsRoute): the printto verb cannot print at actual size or keep a page
+unturned, and a helper older than 3.5 ignores disable-auto-rotation.
 */
 
 // commandTimeout bounds every shell-out. A wedged helper must not hold a
@@ -91,17 +94,25 @@ Get-CimInstance -ClassName Win32_Printer -ErrorAction Stop |
 	return list, nil
 }
 
-// findHelper locates the PDF print helper, preferring the copy the installer
-// placed beside the agent so behaviour does not depend on what else the user
-// happens to have installed.
-func findHelper(configured string) string {
-	return firstExisting(
-		configured,
+// bundledHelpers are where the installer puts the PDF helper it ships, the
+// SumatraPDF that fetch-helper.sh pins (3.5.2).
+func bundledHelpers() []string {
+	return []string{
 		besideExecutable("SumatraPDF.exe"),
 		besideExecutable(`helper\SumatraPDF.exe`),
+	}
+}
+
+// findHelper locates the PDF print helper, preferring the copy the installer
+// placed beside the agent so behaviour does not depend on what else the user
+// happens to have installed. (A configured helperPath still comes first.)
+func findHelper(configured string) string {
+	candidates := append([]string{configured}, bundledHelpers()...)
+	candidates = append(candidates,
 		`C:\Program Files\SumatraPDF\SumatraPDF.exe`,
 		`C:\Program Files (x86)\SumatraPDF\SumatraPDF.exe`,
 	)
+	return firstExisting(candidates...)
 }
 
 // canPrintOS reports whether this machine can actually spool a PDF.
@@ -114,36 +125,33 @@ func canPrintOS(cfg *Config) bool {
 	return findHelper(cfg.HelperPath) != ""
 }
 
-// printPDFOS sends path to the named printer. printer is always a name the OS
-// itself reported (resolvePrinter guarantees it), never caller-supplied text.
-func printPDFOS(cfg *Config, path, printer, jobName string, copies int) error {
-	if helper := findHelper(cfg.HelperPath); helper != "" {
-		return printViaHelper(helper, path, printer, copies)
-	}
-	if err := printViaShellVerb(path, printer); err == nil {
-		return nil
-	} else if !isVerbUnavailable(err) {
-		return err
-	}
-	return errNoPdfHelper
+// printPDFOS sends the job to the named printer. job.printer is always a name
+// the OS itself reported (resolvePrinter guarantees it), never caller-supplied
+// text. The route, and why a label job has only one, is windowsRoute's; the
+// wiring is windowsPrint's, which is tested on every OS.
+func printPDFOS(cfg *Config, job printJob) error {
+	return windowsPrint(job, findHelper(cfg.HelperPath), bundledHelpers(), printViaShellVerb, isVerbUnavailable)
 }
 
-func printViaHelper(helper, path, printer string, copies int) error {
-	args := []string{"-print-to", printer, "-silent", "-exit-when-done"}
-	if copies > 1 {
-		// SumatraPDF spells a copy count as "<n>x" in its print settings.
-		args = append(args, "-print-settings", strconv.Itoa(copies)+"x")
-	}
-	args = append(args, path)
+// labelMediaOS: labels print at their actual size, unturned when asked, only
+// through the helper Sally Desktop ships. A helper found anywhere else may be
+// older than 3.5 and ignore disable-auto-rotation, so labels stay in the
+// browser until Sally Desktop is reinstalled (or helperPath is cleared).
+func labelMediaOS(cfg *Config) bool {
+	return isBundledHelper(findHelper(cfg.HelperPath), bundledHelpers())
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
-	defer cancel()
-
-	cmd := hidden(exec.CommandContext(ctx, helper, args...))
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("print helper failed: %w: %s", err, strings.TrimSpace(string(out)))
+// labelNote says, for the status page, how labels reach the printer here.
+func labelNote(cfg *Config) string {
+	helper := findHelper(cfg.HelperPath)
+	switch {
+	case helper == "":
+		return "Labels print through your browser's print dialog until the PDF print helper is installed: reinstall Sally Desktop."
+	case !isBundledHelper(helper, bundledHelpers()):
+		return "Labels print through your browser's print dialog: the PDF print helper in use (" + helper +
+			") is not the one Sally Desktop ships. Reinstall Sally Desktop, or clear helperPath in config.json."
 	}
-	return nil
+	return "Labels go to the PDF print helper Sally Desktop ships at their actual size (noscale), and for a printer whose two-label test answer is label B, it is also told not to turn them (disable-auto-rotation)."
 }
 
 // printViaShellVerb asks the registered PDF handler to print to a named queue.

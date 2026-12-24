@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -18,7 +17,8 @@ Other platforms (Linux and friends)
 Not a shipped target — Sally's users are on Windows and macOS. This file exists
 so the agent still builds and its tests still run on a Linux CI box, and it uses
 CUPS exactly as macOS does, so a developer on Linux gets a working agent for
-free rather than a compile error.
+free rather than a compile error. Labels are the exception: they are not offered
+here (labelMediaOS), so Sally prints them through the browser.
 */
 
 const commandTimeout = 60 * time.Second
@@ -61,20 +61,26 @@ func canPrintOS(_ *Config) bool {
 	return err == nil
 }
 
-func printPDFOS(_ *Config, path, printer, jobName string, copies int) error {
-	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
-	defer cancel()
-
-	args := []string{"-d", printer, "-n", strconv.Itoa(copies)}
-	if jobName != "" {
-		args = append(args, "-t", jobName)
+func printPDFOS(_ *Config, job printJob) error {
+	// The handler refuses label jobs here first (labelMediaOS); this is the
+	// second line, so a label job can never print as an ordinary one.
+	if job.opts.isLabel() {
+		return errNoLabelMedia
 	}
-	args = append(args, path)
-
-	if out, err := exec.CommandContext(ctx, "lp", args...).CombinedOutput(); err != nil {
+	if out, err := spoolerRun(job.timeout, "lp", lpArgs(job)...); err != nil {
 		return fmt.Errorf("lp failed: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// labelMediaOS is false here. Linux is not a shipped target, and its CUPS
+// filters (cups-filters' pdftopdf, not macOS's) have not been checked with
+// lpArgs's options on a label printer, so Sally keeps labels in the browser.
+func labelMediaOS(_ *Config) bool { return false }
+
+// labelNote says, for the status page, how labels reach the printer here.
+func labelNote(_ *Config) string {
+	return "Labels print through your browser's print dialog: Sally Desktop prints labels itself only on Windows and macOS."
 }
 
 func copiesNote() string {

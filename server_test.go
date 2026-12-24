@@ -27,13 +27,15 @@ func newTestServer(t *testing.T, printers []Printer, printErr error) (*server, *
 	// Whether the machine can spool at all is a platform question; pin it here
 	// so these tests behave the same on a box with no PDF helper installed.
 	s.canPrintFn = func(*Config) bool { return true }
-	s.printPDF = func(_ *Config, _, printer, jobName string, copies int) error {
+	s.printPDF = func(_ *Config, job printJob) error {
 		if printErr != nil {
 			return printErr
 		}
-		printed = append(printed, printer)
+		printed = append(printed, job.printer)
 		return nil
 	}
+	// Labels are a platform question too (labelMediaOS); pin it the same way.
+	s.labelMediaFn = func(*Config) bool { return true }
 	return s, &printed
 }
 

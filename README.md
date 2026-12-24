@@ -48,7 +48,8 @@ The web-side half lives in the `erp-sally` monorepo, not here:
 | `infra/sst.config.ts` | the S3 + CloudFront distribution this publishes to |
 
 **The two repositories share a protocol, so change it in lockstep.** Ports,
-header names, endpoint shapes and the `canPrint` flag are a contract. It is
+header names, endpoint shapes, the `canPrint` flag, the ping's `features` and
+the label parameters of `/v1/print` ([Labels](#labels)) are a contract. It is
 versioned (`/v1`) precisely so an old agent keeps working against a new Sally —
 when you break it, bump the prefix rather than redefining `/v1` in place.
 
@@ -430,7 +431,7 @@ status page.
 ## Platform notes
 
 **macOS** is CUPS, and PDF is its native spool format, so `lp -d NAME file.pdf`
-is the whole implementation.
+is the whole implementation (labels add a few `-o` options: [Labels](#labels)).
 
 **Windows** has no supported way to print a PDF to a *named* printer from the
 command line: the shell's `print` verb targets only the default printer, and
@@ -456,6 +457,109 @@ than no dropdown at all.
 > mere aggregation and does not affect Sally's licensing, but the installer
 > that ships it must carry its licence text and a written offer for its source.
 > Settle this before the first release build.
+
+## Labels
+
+Sally's barcode labels (erp-sally `docs/barcodes.md`, D15) print through the
+agent instead of the browser: **roll labels** on a label printer (TSC, Zebra
+and the like) and **A4 label sheets** on any printer, at their actual size.
+
+**Which printer is a label printer is chosen in Sally, not here:** Settings →
+Barcodes & Labels → This computer (or Printer settings on the labels page),
+one printer for roll labels and one for label sheets, remembered for each
+computer. A label job always names its printer, and the agent refuses one that
+does not rather than send it to the default printer.
+
+**The ping says whether labels can come here.** `/v1/ping` answers
+`features: ["label-media"]` when this build, on this machine, prints labels at
+their actual size and leaves them unturned when asked, and `features: []`
+otherwise. Sally sends label jobs only to an agent that lists it; an older
+agent, or one that does not list it, gets none, and Sally prints labels through
+the browser.
+
+| | label-media |
+| --- | --- |
+| macOS | whenever `lp` is there |
+| Windows | only with the SumatraPDF the installer ships beside the agent (3.5.2, pinned by `fetch-helper.sh`); a helper found anywhere else may be older than 3.5 and ignore `disable-auto-rotation`, and the `printto` verb can do neither |
+| Linux | never: not a shipped target, and its CUPS filters (cups-filters, not Apple's) are unchecked with these options |
+
+**The parameters**, which Sally sends only with label-media. A value of `fit`,
+`rotate` or `pages` other than those below, or one given twice, is refused with
+a 400 that says what is wrong; a label job without a printer is a 400; on a
+machine without label-media it is a 503 with code `no_label_media`. Other query
+parameters (`paper=`, `landscape`, `portrait` and the like) are ignored, as they
+always have been; the agent never acts on them. Without the three a job prints
+exactly as before.
+
+| Parameter | Meaning | macOS (`lp`) | Windows (SumatraPDF `-print-settings`) |
+| --- | --- | --- | --- |
+| `fit=actual` | actual size, never fitted | `-o fit-to-page=false -o fitplot=false -o print-scaling=none` | `noscale` |
+| `rotate=auto` | as the printer turns it | nothing | nothing |
+| `rotate=straight` | never turned | `-o orientation-requested=3 -o landscape=false` | `disable-auto-rotation` |
+| `pages=N` (1 to 1000) | how long to wait | the spooler's timeout | the spooler's timeout |
+
+Never a paper size, `portrait` or `landscape`: the page size is the PDF's.
+
+- **macOS.** `fit-to-page` is CUPS's scale-to-fit switch; Apple's PDF filters
+  also read the older `fitplot`, which wins over it, so both go off, and with
+  both off those filters do not scale a page. `orientation-requested=3` is
+  CUPS's "portrait orientation (no rotation)", and `landscape=false` turns off a
+  saved `landscape` default, which would otherwise win. `print-scaling=none` is
+  the IPP attribute for a driverless queue that hands the PDF to the printer;
+  Apple's filters ignore it. Checked with `cupsfilter` on macOS 27 (CUPS 2.3.4)
+  and the Zebra ZPL driver from CUPS's `sample.drv`: a 50 x 25 mm label on 50 x
+  25 mm stock prints at 100 % and unturned, and on a mismatched 25 x 50 mm stock
+  it is still not shrunk. Two things turn it. Fitting (`fit-to-page` or
+  `fitplot`), which the label options switch off. And a rotation saved as the
+  queue's default (`landscape` or `orientation-requested=4`, set with
+  `lpoptions`), which Apple's filters apply even with fitting off. A label sent
+  with `rotate=auto` then comes out turned, and cut off where the turned label
+  does not fit. `rotate=straight` overrides that default. So on a Mac with no
+  saved rotation, `auto` and `straight` print alike.
+- **Windows.** `noscale` prints at actual size from the paper's top-left
+  corner instead of SumatraPDF's default shrink-to-fit. Without
+  `disable-auto-rotation` SumatraPDF turns a page wider than tall (a 50 x 25 mm
+  label) whenever the driver says Portrait, which is how Sally tells people to
+  set up a label printer; with it, the label goes as it is. SumatraPDF 3.5.2
+  still turns it once when it takes the printer to be in landscape: the driver
+  is set to Landscape, or does not say and its paper is wider than tall. Then
+  `auto` is the one that comes out straight, which is what the two-label test
+  is for. SumatraPDF sizes the paper from the PDF's first page, as for every
+  job (a matching paper of the driver's, or a custom size).
+
+**The two-label test.** Printers and drivers differ in whether they turn a label
+that is wider than it is tall. The first roll print to a printer, or "Test with
+labels A and B" in Sally, prints label A with `rotate=auto` (as the printer
+turns it) and label B with `rotate=straight` (never turned). The person says
+which came out straight, and Sally sends that printer's labels that way from
+then on. Neither: set the printer's paper to the label size, Portrait, and test
+again.
+
+**Waiting.** Sally waits 60 s plus 1 s a page, at most 10 minutes
+(`agentPrintTimeoutMs`), counted from before the upload, and sends a long run in
+parts of 200 roll labels or 4 sheets. The agent counts the same wait from the
+moment the request arrives, so the upload and the printer list come out of it,
+and gives the spooler what is left less 5 s, so that its own answer, a timeout
+included, arrives first. When less than a second would be left, it prints
+nothing and says so (504). A job without `pages` keeps its 60 s from when the
+spooler starts. The upload streams straight into the temp file the spooler
+reads, so a long run is never held in memory, and a body that does not start
+like a PDF is refused (400) from its first bytes, before anything more is read.
+
+**The reply is kept.** Once a job is accepted (the token, the parameters, the
+rate limit, the whole upload, the PDF check and the printer have all passed),
+its connection stays open past the server's 90 s write timeout for as long as
+the spooler may take. Before, the printer list plus a slow spooler could
+outlast that timeout. The reply was then lost, and a browser may send a POST
+again on a reused connection. Invoices get this too; a slow upload or a
+refused request never does.
+
+**No second attempt.** The answer is ok only once `lp` or SumatraPDF has handed
+the job to the spooler; one that exits saying yes is taken at its word even when
+something it started still holds its output. A refusal is a 500, a timeout on a
+label job a 504, and neither is retried or sent another way: a job that reached
+the queue would print twice. Sally then says "Sally Desktop did not confirm the print; check the
+printer before printing again" and never resends by itself.
 
 ## Distribution
 
@@ -660,6 +764,12 @@ The installers build and the release publishes them. What is left:
   installer. The URLs are already wired through as
   `NEXT_PUBLIC_PRINT_AGENT_WINDOWS_URL` / `..._MAC_URL` — note these now point
   at `.msi` / `.pkg`; the `.zip` aliases are still published beside them.
+- **Labels on a real label printer.** The label options are unit-tested and
+  the macOS ones were run through Apple's filters with `cupsfilter`, but no label
+  has been printed. Before release, on macOS and on Windows: a 50 x 25 mm roll
+  label on a TSC or Zebra class printer with each answer of the two-label test,
+  an A4 sheet at 100 %, and a 200-label part (one job, nothing printed twice,
+  Sally hears back in time).
 - **A real print on paper.** The path is verified as far as the Windows
   spooler: a job submitted through `/v1/print` was accepted, rendered to one
   page, and queued on a real printer. No sheet has come out of one yet.

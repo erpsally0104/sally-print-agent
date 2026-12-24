@@ -2,12 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -29,11 +30,19 @@ type server struct {
 	// button doesn't have to kill anything abruptly.
 	stop func()
 
-	// The two OS calls, injected so the handlers — where the security controls
+	// The OS calls, injected so the handlers — where the security controls
 	// live — can be tested without a real printer attached.
 	listPrinters func() ([]Printer, error)
-	printPDF     func(cfg *Config, path, printer, jobName string, copies int) error
+	printPDF     func(cfg *Config, job printJob) error
 	canPrintFn   func(cfg *Config) bool
+	// labelMediaFn says whether labels print at their actual size, unturned
+	// when asked, on this machine (printjob.go).
+	labelMediaFn func(cfg *Config) bool
+	// now is the clock a print job's budget is measured on (spoolBudget).
+	now func() time.Time
+	// holdOpen keeps an accepted print job's connection open while it spools
+	// (keepOpen); a field so the tests can see when it is used.
+	holdOpen func(w http.ResponseWriter, d time.Duration)
 
 	// desk is the scanning agent; nil when scanning could not start.
 	desk scanDesk
@@ -52,7 +61,7 @@ func newServer(cfg *Config, version string, logger *log.Logger) *server {
 		logger.Printf("could not make the page token: %v", err)
 		csrf = ""
 	}
-	return &server{
+	s := &server{
 		csrf:    csrf,
 		cfg:     cfg,
 		version: version,
@@ -66,7 +75,11 @@ func newServer(cfg *Config, version string, logger *log.Logger) *server {
 		listPrinters: listPrintersOS,
 		printPDF:     printPDFOS,
 		canPrintFn:   canPrintOS,
+		labelMediaFn: labelMediaOS,
+		now:          time.Now,
 	}
+	s.holdOpen = s.keepOpen
+	return s
 }
 
 func (s *server) logf(format string, args ...any) {
@@ -119,6 +132,9 @@ func (s *server) handlePing(w http.ResponseWriter, r *http.Request) {
 		// printers on a machine that cannot spool to them, and offering a choice
 		// that is then ignored is worse than offering none.
 		"canPrint": s.canPrint(),
+		// What this agent does beyond printing a PDF as it is. Always a list,
+		// so Sally can tell "none" from an agent that predates the field.
+		"features": s.features(),
 	}
 	// No Origin means a non-browser caller (curl, another local process). It
 	// gets to see that the agent is alive, but never the token.
@@ -144,19 +160,41 @@ func (s *server) handlePrinters(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) canPrint() bool { return s.canPrintFn(s.cfg) }
 
+// labelMedia reports whether label jobs print here as Sally asks: at their
+// actual size, and unturned for rotate=straight. Only a machine that can print
+// at all can.
+func (s *server) labelMedia() bool { return s.canPrint() && s.labelMediaFn(s.cfg) }
+
+// features is the ping's list. label-media appears only where labelMedia holds,
+// so a machine that would shrink or turn labels keeps them in the browser.
+func (s *server) features() []string {
+	features := []string{}
+	if s.labelMedia() {
+		features = append(features, labelMediaFeature)
+	}
+	return features
+}
+
 func (s *server) printers() ([]Printer, error) {
 	return s.cache.get(time.Now(), s.listPrinters)
 }
 
 // handlePrint spools one PDF.
 //
-// Query: printer (optional — empty means the default), copies, job.
+// Query: printer (optional — empty means the default), copies, job; for labels
+// also fit, rotate and pages (printjob.go), and then printer is required.
 // Body:  the PDF itself, Content-Type: application/pdf.
 //
 // The Content-Type requirement is not pedantry: it is not a CORS-safelisted
 // value, so the browser must preflight, and the preflight is where a hostile
 // origin is turned away. A "simple" POST would already have printed.
+//
+// The answer is ok only once the spooler has taken the job. Any failure is
+// reported as one and nothing is tried a second time: a job that reached the
+// queue would print twice.
 func (s *server) handlePrint(w http.ResponseWriter, r *http.Request) {
+	// Sally's wait started before the upload; a job's budget counts from here.
+	arrived := s.now()
 	if r.Method != http.MethodPost {
 		writeJSONError(w, http.StatusMethodNotAllowed, "use POST")
 		return
@@ -165,23 +203,50 @@ func (s *server) handlePrint(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusUnsupportedMediaType, "send the PDF with Content-Type: application/pdf")
 		return
 	}
+
+	q := r.URL.Query()
+	// Label parameters are checked before anything is read or counted: a job
+	// this agent would print other than as asked must not print at all.
+	opts, err := parsePrintOptions(q)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if opts.isLabel() {
+		if strings.TrimSpace(q.Get("printer")) == "" {
+			writeJSONError(w, http.StatusBadRequest,
+				"name the printer for labels: they never go to the default printer")
+			return
+		}
+		if !s.labelMedia() {
+			writeJSONCode(w, http.StatusServiceUnavailable, "no_label_media", errNoLabelMedia.Error())
+			return
+		}
+	}
+
 	if !s.limiter.allow(time.Now()) {
 		writeJSONError(w, http.StatusTooManyRequests, "too many print jobs — slow down")
 		return
 	}
 
+	// Straight to a temp file: the spooler wants a path, and a long run of
+	// labels has no business sitting in memory on the way there.
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
-	body, err := io.ReadAll(r.Body)
+	path, err := spoolUpload(r.Body)
 	if err != nil {
-		writeJSONError(w, http.StatusRequestEntityTooLarge, "the PDF is too large to print")
+		switch {
+		case errors.Is(err, errNotPDF):
+			writeJSONError(w, http.StatusBadRequest, "that is not a PDF")
+		case errors.Is(err, errUploadRead):
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "the PDF is too large to print")
+		default:
+			s.logf("spooling to a temp file failed: %v", err)
+			writeJSONError(w, http.StatusInternalServerError, "could not prepare the document")
+		}
 		return
 	}
-	if !looksLikePDF(body) {
-		writeJSONError(w, http.StatusBadRequest, "that is not a PDF")
-		return
-	}
+	defer os.Remove(path)
 
-	q := r.URL.Query()
 	copies := clampCopies(atoiOr(q.Get("copies"), 1))
 	jobName := sanitiseJobName(q.Get("job"))
 
@@ -199,15 +264,31 @@ func (s *server) handlePrint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	path, err := writeTempPDF(body)
-	if err != nil {
-		s.logf("spooling to a temp file failed: %v", err)
-		writeJSONError(w, http.StatusInternalServerError, "could not prepare the document")
+	job := printJob{
+		path:    path,
+		printer: printer,
+		jobName: jobName,
+		copies:  copies,
+		opts:    opts,
+		timeout: spoolBudget(opts, arrived, s.now()),
+	}
+	if job.timeout < minSpoolWindow {
+		// Sally stops waiting before the spooler could finish: printing now
+		// would print a run Sally reports as unconfirmed. Nothing is printed.
+		s.logf("not printing %q to %q: Sally's wait ran out before the printer was reached", jobName, printer)
+		writeJSONError(w, http.StatusGatewayTimeout,
+			"Sally Desktop ran out of time before reaching the printer; nothing was printed")
 		return
 	}
-	defer os.Remove(path)
+	// Accepted: the token, the parameters, the rate limit, the whole upload,
+	// the PDF check and the printer have all passed. The server's 90 s write
+	// timeout counts from the request's headers, and the printer list and the
+	// spooler can outlast it; a reply lost that way could have the browser
+	// send the job again, so the reply is kept open as long as the spooler
+	// may take.
+	s.holdOpen(w, job.timeout+replyGrace)
 
-	if err := s.printPDF(s.cfg, path, printer, jobName, copies); err != nil {
+	if err := s.printPDF(s.cfg, job); err != nil {
 		if isNoHelper(err) {
 			// Distinct status and code so Sally can fall back to the browser's
 			// print dialog instead of telling the user printing failed.
@@ -216,17 +297,50 @@ func (s *server) handlePrint(w http.ResponseWriter, r *http.Request) {
 				"this machine has no PDF print helper installed")
 			return
 		}
+		if opts.isLabel() {
+			s.logf("printing labels (%s) to %q failed: %v", opts, printer, err)
+			switch {
+			case errors.Is(err, errPrintTimeout):
+				writeJSONError(w, http.StatusGatewayTimeout, fmt.Sprintf(
+					"the print queue did not take the labels within %d seconds", int(job.timeout.Seconds())))
+			case errors.Is(err, errNoLabelMedia):
+				writeJSONCode(w, http.StatusServiceUnavailable, "no_label_media", errNoLabelMedia.Error())
+			default:
+				writeJSONError(w, http.StatusInternalServerError, "the printer rejected the job")
+			}
+			return
+		}
 		s.logf("printing to %q failed: %v", printer, err)
 		writeJSONError(w, http.StatusInternalServerError, "the printer rejected the job")
 		return
 	}
 
-	s.logf("printed %q to %q (%d cop%s)", jobName, printer, copies, plural(copies))
+	if opts.isLabel() {
+		s.logf("printed %q to %q (%d cop%s; labels: %s)", jobName, printer, copies, plural(copies), opts)
+	} else {
+		s.logf("printed %q to %q (%d cop%s)", jobName, printer, copies, plural(copies))
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"printer": printer,
 		"copies":  copies,
 	})
+}
+
+// keepOpen keeps this request's connection open for d from now, past the
+// server's read and write timeouts, which count from the request's headers.
+// It is used only once a print job is accepted, so it can never keep a slow
+// upload or a refused request open. The test recorder cannot hold anything
+// open, which is not worth a log line.
+func (s *server) keepOpen(w http.ResponseWriter, d time.Duration) {
+	rc := http.NewResponseController(w)
+	deadline := time.Now().Add(d)
+	if err := rc.SetWriteDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		s.logf("could not keep the reply open: %v", err)
+	}
+	if err := rc.SetReadDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		s.logf("could not keep the request open: %v", err)
+	}
 }
 
 // handleAutostart turns "start at login" on or off from the status page.

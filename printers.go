@@ -102,32 +102,6 @@ func clampCopies(n int) int {
 
 const maxCopies = 20
 
-// writeTempPDF spills the uploaded bytes to a private temp file, because both
-// platforms' print paths take a path rather than a stream. The caller removes it.
-func writeTempPDF(body []byte) (string, error) {
-	f, err := os.CreateTemp("", "sally-print-*.pdf")
-	if err != nil {
-		return "", fmt.Errorf("creating a temporary file: %w", err)
-	}
-	path := f.Name()
-	// 0600: the spooled document is the user's business and nobody else's.
-	if err := f.Chmod(0o600); err != nil && !isWindows() {
-		f.Close()
-		os.Remove(path)
-		return "", fmt.Errorf("securing %s: %w", path, err)
-	}
-	if _, err := f.Write(body); err != nil {
-		f.Close()
-		os.Remove(path)
-		return "", fmt.Errorf("writing %s: %w", path, err)
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(path)
-		return "", fmt.Errorf("closing %s: %w", path, err)
-	}
-	return path, nil
-}
-
 // looksLikePDF rejects a body that is not a PDF before it reaches the spooler.
 // A printer handed arbitrary bytes can emit pages of garbage.
 func looksLikePDF(body []byte) bool {

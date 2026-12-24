@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -21,7 +20,7 @@ to do — which is why there is no equivalent of errNoPdfHelper on this platform
 
   lpstat -e            queue names, one per line
   lpstat -d            the system default destination
-  lp -d NAME -n N -t T sends the file
+  lp -d NAME -n N -t T sends the file (labels add -o options: lpArgs)
 */
 
 const commandTimeout = 60 * time.Second
@@ -79,21 +78,30 @@ func canPrintOS(_ *Config) bool {
 	return err == nil
 }
 
-// printPDFOS hands the file to CUPS. printer is always a name lpstat reported.
-func printPDFOS(_ *Config, path, printer, jobName string, copies int) error {
-	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
-	defer cancel()
-
-	args := []string{"-d", printer, "-n", strconv.Itoa(copies)}
-	if jobName != "" {
-		args = append(args, "-t", jobName)
-	}
-	args = append(args, path)
-
-	if out, err := exec.CommandContext(ctx, "lp", args...).CombinedOutput(); err != nil {
+// printPDFOS hands the file to CUPS. job.printer is always a name lpstat
+// reported. lp returns once the scheduler has queued the job.
+func printPDFOS(_ *Config, job printJob) error {
+	if out, err := spoolerRun(job.timeout, "lp", lpArgs(job)...); err != nil {
 		return fmt.Errorf("lp failed: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// labelMediaOS: labels print at their actual size, unturned when asked,
+// wherever lp is. The options lpArgs adds are CUPS's own, and macOS's PDF
+// filters read them: with fit-to-page and fitplot off they do not scale a
+// page, and with orientation-requested=3 and landscape=false they do not turn
+// it either. A queue with a saved landscape or orientation-requested=4 default
+// still turns a page sent with rotate=auto (checked with cupsfilter on macOS 27
+// and a Zebra ZPL PPD).
+func labelMediaOS(cfg *Config) bool { return canPrintOS(cfg) }
+
+// labelNote says, for the status page, how labels reach the printer here.
+func labelNote(cfg *Config) string {
+	if !labelMediaOS(cfg) {
+		return "Labels print through your browser's print dialog: this Mac has no lp command to print with."
+	}
+	return "Labels go to CUPS with fit-to-page off, so they print at 100% on the printer's label stock. For a printer whose two-label test answer is label B, CUPS is also told not to turn them; for label A they follow the printer's own setting, which turns them if the printer is set to landscape."
 }
 
 func copiesNote() string {

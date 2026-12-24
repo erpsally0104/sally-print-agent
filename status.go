@@ -37,6 +37,8 @@ type statusView struct {
 	CurrentExe     string
 	PrinterErr     string
 	CopiesNote     string
+	LabelMedia     bool
+	LabelNote      string
 	Origins        []string
 	CSRF           string
 	Scan           scanCard
@@ -96,6 +98,8 @@ func (s *server) handleStatusPage(w http.ResponseWriter, r *http.Request) {
 		Platform:   runtime.GOOS + "/" + runtime.GOARCH,
 		CanPrint:   s.canPrint(),
 		CopiesNote: copiesNote(),
+		LabelMedia: s.labelMedia(),
+		LabelNote:  labelNote(s.cfg),
 		Origins:    s.cfg.AllowedOrigins,
 		CSRF:       s.csrf,
 		Scan:       s.scanCard(),
@@ -307,6 +311,17 @@ var statusTemplate = template.Must(template.New("status").Parse(`<!doctype html>
     {{else}}
       <p class="warn">No printers are installed on this machine.</p>
     {{end}}
+  </div>
+
+  <div class="card" id="labels-card">
+    <h2>Labels</h2>
+    {{if .LabelMedia}}
+      <p>Barcode labels from Sally print through Sally Desktop at their actual size: roll labels on a label printer, and A4 label sheets on any printer.</p>
+      <p class="note">{{.LabelNote}}</p>
+    {{else}}
+      <p class="warn">{{.LabelNote}}</p>
+    {{end}}
+    <p class="note">Which printer takes roll labels and which takes label sheets is chosen in Sally, under Settings &rarr; Barcodes &amp; Labels, for each computer. The two-label test there (&ldquo;Test with labels A and B&rdquo;) prints label A as the printer turns it and label B never turned; the one that comes out straight tells Sally how to send labels to that printer.</p>
   </div>
 
   <div class="card">
