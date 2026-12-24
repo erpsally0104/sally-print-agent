@@ -56,7 +56,21 @@ if [ "$got" != "$HELPER_ZIP_SHA256" ]; then
   exit 1
 fi
 
-unzip -o -q "$tmp/helper.zip" -d "$tmp"
+# Whichever unpacker this machine has: GitHub's Windows image stopped shipping
+# unzip in Git Bash in late 2026, but has 7-Zip (the release packages with it).
+# The executable's own checksum below is what makes the result trustworthy.
+if command -v unzip >/dev/null 2>&1; then
+  unzip -o -q "$tmp/helper.zip" -d "$tmp"
+elif command -v 7z >/dev/null 2>&1; then
+  7z x -y -bd -o"$tmp" "$tmp/helper.zip" >/dev/null
+elif command -v python3 >/dev/null 2>&1; then
+  python3 -m zipfile -e "$tmp/helper.zip" "$tmp"
+elif command -v python >/dev/null 2>&1; then
+  python -m zipfile -e "$tmp/helper.zip" "$tmp"
+else
+  echo "no unzip, 7z or python to unpack the archive" >&2
+  exit 1
+fi
 # The archive holds one versioned exe; the agent looks for a stable name.
 mv "$tmp/SumatraPDF-${HELPER_VERSION}-64.exe" "$TARGET"
 
